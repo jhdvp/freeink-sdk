@@ -53,6 +53,11 @@ uint8_t SecureClient::connected() {
 }
 bool SecureClient::tls13Available() { return true; }
 bool hostResolves(const char*) { return true; }
+
+// No resolver backend in this binary: keep the hostname connect.
+DeadlineDns::Status DeadlineDns::resolve(const char*, uint32_t, IPAddress&, const AbortFn&) {
+  return DeadlineDns::Status::Unavailable;
+}
 }  // namespace freeink
 
 void reset(std::initializer_list<const char*> replies) {

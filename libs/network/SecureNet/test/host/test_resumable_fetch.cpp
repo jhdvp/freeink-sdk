@@ -22,9 +22,15 @@ void SecureClient::flush() {}
 void SecureClient::stop() {}
 uint8_t SecureClient::connected() { return 0; }
 bool SecureClient::tls13Available() { return false; }
-// The plain-http path checks hostResolves(); tests flip dnsWorks.
+// The plain-http path resolves through DeadlineDns; tests flip dnsWorks.
 bool dnsWorks = true;
-bool hostResolves(const char*) { return dnsWorks; }
+
+// No resolver backend in this binary: a name that resolves keeps connecting
+// by hostname through the fake WiFiClient (test_deadline_dns covers the
+// resolver itself), and one that does not must fail before any connect.
+DeadlineDns::Status DeadlineDns::resolve(const char*, uint32_t, IPAddress&, const AbortFn&) {
+  return dnsWorks ? DeadlineDns::Status::Unavailable : DeadlineDns::Status::Failed;
+}
 }  // namespace freeink
 
 using freeink::FetchOptions;

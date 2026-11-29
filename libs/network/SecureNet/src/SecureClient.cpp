@@ -2,11 +2,15 @@
 
 #include <Network.h>
 
+#include "DeadlineDns.h"
+
 // wolfSSL is only pulled in when explicitly enabled. This keeps the default SDK
 // build free of the wolfSSL dependency while leaving a single, well-defined
 // integration point for the TLS 1.3 transport.
 #if defined(FREEINK_NET_WOLFSSL)
 #include <wolfssl/ssl.h>
+#include <wolfssl/error-ssl.h>
+#include <wolfssl/wolfcrypt/error-crypt.h>
 #if defined(FREEINK_WOLFSSL_RETAIN_INPUT_BUFFER)
 #include <wolfssl/internal.h>
 #include <atomic>
@@ -69,9 +73,37 @@ bool isWantIo(const int err) {
   // an out-of-memory handshake spin until the deadline instead of failing fast.
   return err == WOLFSSL_ERROR_WANT_READ || err == WOLFSSL_ERROR_WANT_WRITE;
 }
+
+// A verification failure must reach the caller as such, not as a generic
+// network error: the user-facing fix (trust, clock, host name) differs.
+SecureClient::ConnectFailure classifyHandshakeError(const int err) {
+  switch (err) {
+    case DOMAIN_NAME_MISMATCH:
+      return SecureClient::ConnectFailure::Hostname;
+    case ASN_BEFORE_DATE_E:
+    case ASN_AFTER_DATE_E:
+      return SecureClient::ConnectFailure::Clock;
+    case ASN_NO_SIGNER_E:
+    case ASN_SIG_CONFIRM_E:
+    case ASN_SELF_SIGNED_E:
+    case ASN_PATHLEN_INV_E:
+    case ASN_NO_PEM_HEADER:
+    case VERIFY_CERT_ERROR:
+    case VERIFY_FINISHED_ERROR:
+    case NO_PEER_CERT:
+      return SecureClient::ConnectFailure::Certificate;
+    case MEMORY_E:
+    case MEMORY_ERROR:
+    case BUFFER_E:
+      return SecureClient::ConnectFailure::Memory;
+    default:
+      return SecureClient::ConnectFailure::Transport;
+  }
+}
 }  // namespace
 
-int SecureClient::connectWithMethod(const char* host, uint16_t port, void* method, const char* label) {
+int SecureClient::connectWithMethod(const char* host, const IPAddress& address, uint16_t port, void* method,
+                                    const char* label, const uint32_t deadlineMs) {
 #if defined(FREEINK_WOLFSSL_DEBUG)
   // Routes wolfSSL's internal trace through wolfSSL_Arduino_Serial_Print (the
   // application provides that hook). Shows exactly where a handshake stalls.
@@ -83,22 +115,33 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
 #endif
   const uint32_t started = millis();
   stop();
-  const uint32_t timeoutMs = getTimeout();
-  if (abortRequested()) return 0;
-  _transport.setConnectionTimeout(timeoutMs);
+  if (abortRequested()) {
+    _failure = ConnectFailure::Aborted;
+    return 0;
+  }
+  const uint32_t tcpBudget = remainingUntil(millis(), deadlineMs);
+  if (tcpBudget == 0) {
+    _failure = ConnectFailure::Timeout;
+    if (Serial) Serial.printf("[SecureClient] TCP connect skipped (%s): deadline exhausted\n", label);
+    return 0;
+  }
+  _transport.setConnectionTimeout(tcpBudget);
   _tcpConnected = false;
-  if (!_transport.connect(host, port)) {
+  if (!_transport.connect(address, port)) {
+    _failure = ConnectFailure::Transport;
     if (Serial) Serial.printf("[SecureClient] TCP connect failed (%s): %s:%u\n", label, host, port);
     return 0;
   }
   _tcpConnected = true;
   if (abortRequested()) {
+    _failure = ConnectFailure::Aborted;
     _transport.stop();
     return 0;
   }
 
   auto* ctx = wolfSSL_CTX_new(static_cast<WOLFSSL_METHOD*>(method));
   if (!ctx) {
+    _failure = ConnectFailure::Memory;
     if (Serial) Serial.printf("[SecureClient] CTX alloc failed (%s), free heap %u\n", label, (unsigned)ESP.getFreeHeap());
     _transport.stop();
     return 0;
@@ -107,15 +150,31 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
 
   if (_insecure) {
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, nullptr);
-  } else if (_rootCA) {
-    wolfSSL_CTX_load_verify_buffer(ctx, reinterpret_cast<const unsigned char*>(_rootCA),
-                                   strlen(_rootCA), WOLFSSL_FILETYPE_PEM);
+  } else {
+    // Fail closed: a verified connection needs a trust anchor, and a bundle
+    // wolfSSL cannot parse must stop the handshake here rather than continue
+    // into a chain check that is guaranteed to reject every peer.
+    if (!_rootCA) {
+      _failure = ConnectFailure::Configuration;
+      if (Serial) Serial.printf("[SecureClient] no CA bundle (%s): setCACert() or setInsecure() required\n", label);
+      stop();
+      return 0;
+    }
+    if (wolfSSL_CTX_load_verify_buffer(ctx, reinterpret_cast<const unsigned char*>(_rootCA), strlen(_rootCA),
+                                       WOLFSSL_FILETYPE_PEM) != WOLFSSL_SUCCESS) {
+      _failure = ConnectFailure::Configuration;
+      if (Serial) Serial.printf("[SecureClient] CA bundle rejected (%s)\n", label);
+      stop();
+      return 0;
+    }
+    wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_PEER, nullptr);
   }
   wolfSSL_SetIORecv(ctx, wcRecv);
   wolfSSL_SetIOSend(ctx, wcSend);
 
   auto* ssl = wolfSSL_new(ctx);
   if (!ssl) {
+    _failure = ConnectFailure::Memory;
     if (Serial) Serial.printf("[SecureClient] SSL alloc failed (%s), free heap %u\n", label, (unsigned)ESP.getFreeHeap());
     stop();
     return 0;
@@ -124,8 +183,18 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   wolfSSL_SetIOReadCtx(ssl, &_transport);
   wolfSSL_SetIOWriteCtx(ssl, &_transport);
   wolfSSL_UseSNI(ssl, WOLFSSL_SNI_HOST_NAME, host, strlen(host));
-  // Chain verification alone accepts any certificate under the pinned root.
-  if (!_insecure) wolfSSL_check_domain_name(ssl, host);
+  if (!_insecure) {
+    // SNI only tells the server which certificate to present; it is not a
+    // check. Without this call any certificate signed by a trusted CA would be
+    // accepted for any host, so a compromised or hostile server on the network
+    // could impersonate the real one.
+    if (wolfSSL_check_domain_name(ssl, host) != WOLFSSL_SUCCESS) {
+      _failure = ConnectFailure::Memory;
+      if (Serial) Serial.printf("[SecureClient] host-name check setup failed (%s): %s\n", label, host);
+      stop();
+      return 0;
+    }
+  }
 #if defined(WOLFSSL_TLS13) && defined(HAVE_CURVE25519)
   // MEMFIX-PORT: pin the TLS 1.3 key_share to X25519. wolfSSL's default is a
   // P-256 share, generated with fast-math bignums that WOLFSSL_SMALL_STACK
@@ -149,21 +218,23 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   // The recv callback is non-blocking (returns WANT_READ when no bytes are
   // buffered), so wolfSSL_connect must be retried across handshake round-trips
   // rather than called once.
-  const uint32_t deadline = millis() + timeoutMs;
   int ret;
   while ((ret = wolfSSL_connect(ssl)) != WOLFSSL_SUCCESS) {
     const int err = wolfSSL_get_error(ssl, ret);
     if (!isWantIo(err)) {
+      _failure = classifyHandshakeError(err);
       if (Serial) Serial.printf("[SecureClient] wolfSSL_connect failed (%s): %d\n", label, err);
       stop();
       return 0;
     }
     if (abortRequested()) {
+      _failure = ConnectFailure::Aborted;
       if (Serial) Serial.printf("[SecureClient] handshake aborted by caller (%s)\n", label);
       stop();
       return 0;
     }
-    if (static_cast<int32_t>(millis() - deadline) >= 0) {
+    if (remainingUntil(millis(), deadlineMs) == 0) {
+      _failure = ConnectFailure::Timeout;
       if (Serial) {
         Serial.printf("[SecureClient] handshake timeout (%s): last err %d, transport %s, free heap %u\n", label, err,
                       _transport.connected() ? "up" : "down", (unsigned)ESP.getFreeHeap());
@@ -173,7 +244,11 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
     }
     delay(5);
   }
+  _failure = ConnectFailure::None;
   _connected = true;
+  // The connect budget is a deadline, not the socket's steady-state timeout:
+  // a DNS lookup that used most of it must not make later body reads time out.
+  _transport.setConnectionTimeout(static_cast<uint32_t>(getTimeout()));
   if (Serial) {
     Serial.printf("[SecureClient] handshake ok (%s): %s / %s in %lu ms\n", label, wolfSSL_get_version(ssl),
                   wolfSSL_get_cipher(ssl), (unsigned long)(millis() - started));
@@ -214,24 +289,70 @@ bool SecureClient::abortRequested() {
 
 int SecureClient::connect(const char* host, uint16_t port) {
   _aborted = false;
+  _failure = ConnectFailure::None;
   stop();
-  if (abortRequested() || !hostResolves(host)) return 0;
+  if (abortRequested()) return 0;
+  // One budget for DNS, TCP and the whole handshake, including the TLS 1.2
+  // retry below: no step starts a fresh clock after the previous one.
+  const uint32_t deadlineMs = deadlineAfter(millis(), static_cast<uint32_t>(getTimeout()));
+  IPAddress address;
+  const DeadlineDns::Status dns = DeadlineDns::resolve(host, deadlineMs, address, [this] { return abortRequested(); });
+  if (dns != DeadlineDns::Status::Ok) {
+    switch (dns) {
+      case DeadlineDns::Status::Timeout:
+      case DeadlineDns::Status::Busy:
+        _failure = ConnectFailure::Timeout;
+        break;
+      case DeadlineDns::Status::Aborted:
+        _failure = ConnectFailure::Aborted;
+        break;
+      default:
+        _failure = ConnectFailure::Transport;
+        break;
+    }
+    if (Serial) {
+      const char* reason = "failed";
+      if (dns == DeadlineDns::Status::Timeout)
+        reason = "timeout";
+      else if (dns == DeadlineDns::Status::Busy)
+        reason = "busy (all lookup slots abandoned)";
+      else if (dns == DeadlineDns::Status::Aborted)
+        reason = "aborted";
+      else if (dns == DeadlineDns::Status::Unavailable)
+        reason = "unavailable";
+      Serial.printf("[SecureClient] DNS %s (%s), %lu ms left\n", reason, host,
+                    (unsigned long)remainingUntil(millis(), deadlineMs));
+    }
+    return 0;
+  }
   // Negotiate the highest mutually supported version rather than pinning TLS 1.3:
   // self-hosted / Let's Encrypt nginx often tops out at TLS 1.2, and a 1.3-only
   // client fails those handshakes outright. v23 still selects 1.3 when the peer
   // offers it (WOLFSSL_TLS13 is enabled) and falls back to 1.2 otherwise.
-  if (connectWithMethod(host, port, wolfSSLv23_client_method(), "auto")) return 1;
+  if (connectWithMethod(host, address, port, wolfSSLv23_client_method(), "auto", deadlineMs)) return 1;
   // Only a failed handshake can be a TLS version problem; don't retry a dead host.
   if (_aborted || !_tcpConnected) return 0;
+  // Only an I/O-level failure earns the TLS 1.2 retry. A rejected certificate,
+  // host-name mismatch, bad clock, or missing CA config was already decided by
+  // verification and would fail identically (and needlessly) a second time.
+  if (_failure != ConnectFailure::Transport && _failure != ConnectFailure::Timeout) return 0;
+  if (remainingUntil(millis(), deadlineMs) == 0) {
+    if (Serial) Serial.println("[SecureClient] TLS 1.2 retry skipped: deadline exhausted");
+    return 0;
+  }
 
   // Some TLS 1.2-only servers are intolerant of a TLS 1.3-capable ClientHello
   // and abort with a fatal handshake_failure alert. Retry with an explicit
   // TLS 1.2 ClientHello before giving up.
   if (Serial) Serial.println("[SecureClient] retrying with TLS 1.2-only handshake");
-  return connectWithMethod(host, port, wolfTLSv1_2_client_method(), "tls1.2");
+  return connectWithMethod(host, address, port, wolfTLSv1_2_client_method(), "tls1.2", deadlineMs);
 }
 
 int SecureClient::connect(IPAddress ip, uint16_t port) {
+  if (ip.type() == IPv6) {
+    const String host = ip.toString();
+    return connect(host.c_str(), port);
+  }
   char host[16];
   snprintf(host, sizeof(host), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
   return connect(host, port);
@@ -289,6 +410,7 @@ uint8_t SecureClient::connected() { return _connected && _transport.connected();
 
 int SecureClient::connect(const char* host, uint16_t port) {
   (void)host; (void)port;
+  _failure = ConnectFailure::Configuration;
   if (Serial) Serial.println("[SecureClient] TLS 1.3 unavailable: build with -DFREEINK_NET_WOLFSSL=1");
   return 0;
 }

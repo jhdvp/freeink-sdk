@@ -46,6 +46,7 @@
 #include <utility>
 #include <vector>
 
+#include "DeadlineDns.h"
 #include "SecureClient.h"
 
 namespace freeink {
@@ -67,8 +68,9 @@ class SecureHttpClient {
   SecureHttpClient(const SecureHttpClient&) = delete;
   SecureHttpClient& operator=(const SecureHttpClient&) = delete;
 
-  // Skip peer verification (SecureClient does likewise). Required today because
-  // the wolfSSL transport has no CA bundle wired up; see setCACert().
+  // Skip peer verification (SecureClient does likewise). Testing only: the
+  // transport verifies the peer chain and host name whenever a CA bundle is
+  // set, and refuses to connect without one.
   void setInsecure() { _insecure = true; }
   // Bulk download: lend wolfSSL a full-record buffer once the request is sent
   // (see SecureClient::reserveFullRecord()). Applies to https connections.
@@ -189,11 +191,10 @@ class SecureHttpClient {
       // Refuse to silently drop transport security: a https -> http redirect
       // stops here (the caller sees the 3xx) unless explicitly allowed.
       if (_scheme == "https" && scheme == "http" && !_allowRedirectDowngrade) return status;
-      // Credentials and caller headers were given for the original origin.
-      if (scheme != _scheme || host != _host || port != _port) {
-        clearBasicAuth();
-        _headers.clear();
-      }
+      // Credentials belong to the origin they were configured for: a redirect
+      // to another host must not receive the caller's Authorization header,
+      // Basic credentials, or cookies.
+      if (scheme != _scheme || host != _host || port != _port) dropCredentials();
       _scheme = scheme;
       _host = host;
       _path = path;
@@ -351,6 +352,10 @@ class SecureHttpClient {
   bool responseComplete() const { return _bodyComplete; }
   bool callbackAborted() const { return _callbackAborted; }
   bool aborted() const { return _aborted; }
+  // Why the last https connection attempt failed; None when it succeeded or no
+  // https connection was attempted. Lets a caller tell a rejected certificate
+  // or host name from an ordinary network failure.
+  SecureClient::ConnectFailure connectFailure() const { return _secure.connectFailure(); }
   bool hasContentLength() const { return _haveContentLength; }
   size_t getContentLength() const { return _contentLength; }
 
@@ -467,6 +472,28 @@ class SecureHttpClient {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
   }
 
+  // Header entries are stored as "Name: value" (see addHeader()).
+  static bool isCredentialHeader(const std::string& line) {
+    static const char* const kNames[] = {"authorization", "proxy-authorization", "cookie"};
+    for (const char* name : kNames) {
+      size_t i = 0;
+      while (name[i] != '\0' && i < line.size() &&
+             std::tolower(static_cast<unsigned char>(line[i])) == name[i]) {
+        ++i;
+      }
+      if (name[i] == '\0' && i < line.size() && line[i] == ':') return true;
+    }
+    return false;
+  }
+
+  // Called when a followed redirect leaves the current origin.
+  void dropCredentials() {
+    clearBasicAuth();
+    _headers.erase(
+        std::remove_if(_headers.begin(), _headers.end(), [](const std::string& line) { return isCredentialHeader(line); }),
+        _headers.end());
+  }
+
   static bool parseUrl(const std::string& url, std::string& scheme, std::string& host, std::string& path,
                        uint16_t& port) {
     const size_t schemeEnd = url.find("://");
@@ -523,11 +550,12 @@ class SecureHttpClient {
 
   // Reuse the kept-alive connection when it matches, else (re)connect.
   //
-  // shouldAbort is handed to the TLS client so a cancel is honoured during
-  // DNS/TCP/handshake too. Without it the read loops are cancellable but the
-  // connect ahead of them is not, and a caller that shows a cancel affordance
-  // is promising something it cannot deliver for the longest part of a failing
-  // request.
+  // shouldAbort is handed to the DNS lookup and the TLS client so a cancel is
+  // honoured during DNS/TCP/handshake too. Without it the read loops are
+  // cancellable but the connect ahead of them is not, and a caller that shows
+  // a cancel affordance is promising something it cannot deliver for the
+  // longest part of a failing request. One setTimeout() budget covers DNS and
+  // TCP for both schemes (SecureClient applies it to the handshake too).
   bool ensureConnected(const AbortCallback& shouldAbort = nullptr) {
     if (connectionMatches()) return true;
     closeConnection();
@@ -546,9 +574,24 @@ class SecureHttpClient {
       _conn = &_secure;
       _connHttps = true;
     } else {
-      _plain.setTimeout(_timeoutMs);
+      const uint32_t deadlineMs = deadlineAfter(millis(), _timeoutMs);
+      IPAddress address;
+      const DeadlineDns::Status dns = DeadlineDns::resolve(_host.c_str(), deadlineMs, address, shouldAbort);
+      if (dns == DeadlineDns::Status::Unavailable) {
+        // No resolver backend (host builds): keep the hostname connect.
+        _plain.setConnectionTimeout(_timeoutMs);
+        if (!_plain.connect(_host.c_str(), _port)) return false;
+      } else {
+        if (dns == DeadlineDns::Status::Aborted) _aborted = true;
+        if (dns != DeadlineDns::Status::Ok) return false;
+        const uint32_t tcpBudget = remainingUntil(millis(), deadlineMs);
+        if (tcpBudget == 0) return false;
+        _plain.setConnectionTimeout(tcpBudget);
+        if (!_plain.connect(address, _port)) return false;
+      }
+      // NetworkClient keeps one timeout for connect, write and read; restore
+      // the configured one after the shortened connect budget.
       _plain.setConnectionTimeout(_timeoutMs);
-      if (!hostResolves(_host.c_str()) || !_plain.connect(_host.c_str(), _port)) return false;
       _conn = &_plain;
       _connHttps = false;
     }

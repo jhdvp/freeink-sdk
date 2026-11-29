@@ -40,18 +40,37 @@ class SecureClient : public Client {
   // Return true to abandon an in-progress connect.
   using AbortCallback = std::function<bool()>;
 
+  // Why the last connect() failed. SecureClient verifies the peer chain and,
+  // for connect(host), that the certificate covers the host unless
+  // setInsecure() was called. Failures are classified so callers can show a
+  // specific message instead of a generic network error.
+  enum class ConnectFailure : uint8_t {
+    None,
+    Aborted,        // the abort callback fired
+    Transport,      // TCP connect or handshake I/O failed (peer alert, RST)
+    Timeout,        // handshake made no progress before the deadline
+    Memory,         // TLS allocation failed
+    Certificate,    // peer chain rejected: unknown CA, bad signature, expired
+    Clock,          // peer certificate rejected on its validity dates
+    Hostname,       // certificate does not cover the requested host
+    Configuration,  // no CA bundle set, CA rejected, or TLS not compiled in
+  };
+
   // Certificate / verification configuration (applied before connect()).
+  // setCACert() enables chain and hostname verification: a PEM bundle of
+  // trusted roots, or nullptr to require setInsecure() for a connection.
   void setCACert(const char* rootCA);
   void setInsecure();  // skip peer verification (testing only)
 
-  // Polled during connect(): between the TCP connect and the handshake, on
+  ConnectFailure connectFailure() const { return _failure; }
+
+  // Polled while DNS resolves, between the TCP connect and the handshake, on
   // every handshake round-trip, and between the two handshake attempts. A
   // caller that drives its own input loop can use this both to cancel and to
   // keep that loop running, the same way the read paths already do.
   //
-  // It cannot interrupt the blocking TCP connect itself, so the longest
-  // uninterruptible stretch is one setConnectionTimeout() window rather than
-  // the four that a failing connect() can otherwise spend.
+  // connect() spends at most one getTimeout() budget in total: DNS, TCP and
+  // the handshake (including the TLS 1.2 retry) share one absolute deadline.
   void setAbortCallback(AbortCallback cb) { _shouldAbort = std::move(cb); }
 
   // Bulk downloads: pre-grow this connection's wolfSSL input buffer after
@@ -89,7 +108,8 @@ class SecureClient : public Client {
   static bool tls13Available();
 
  private:
-  int connectWithMethod(const char* host, uint16_t port, void* method, const char* label);
+  int connectWithMethod(const char* host, const IPAddress& address, uint16_t port, void* method, const char* label,
+                        uint32_t deadlineMs);
 
   // Polls _shouldAbort and latches _aborted so callers can tell a cancel from
   // a failure after connect() returns 0.
@@ -98,6 +118,7 @@ class SecureClient : public Client {
   WiFiClient _transport;
   AbortCallback _shouldAbort;
   bool _aborted = false;
+  ConnectFailure _failure = ConnectFailure::None;
   bool _tcpConnected = false;  // the last connectWithMethod() reached the handshake
   const char* _rootCA = nullptr;
   bool _insecure = false;
